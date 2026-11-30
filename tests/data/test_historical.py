@@ -430,10 +430,9 @@ class HistoricalProviderTests(unittest.TestCase):
                     "INSERT INTO collection_runs(run_id, source, started_at, status) "
                     "VALUES ('r', 'YAHOO_FINANCE', '2026-09-18T00:00:00+00:00', 'success')"
                 )
-                payload = connection.execute(
-                    "INSERT INTO raw_payloads(run_id, source, endpoint, fetched_at, sha256, payload_json) "
-                    "VALUES ('r', 'YAHOO_FINANCE', 'fixture://', '2026-09-18T00:00:00+00:00', 'sha', '{}')"
-                ).lastrowid
+                payload = database.insert_raw_payload(
+                    connection, "r", "YAHOO_FINANCE", "fixture://", "2026-09-18T00:00:00+00:00", "{}", sha256="sha",
+                )
                 for trade_date, adjusted in (
                     ("2026-09-15", "96.9999"), ("2026-09-16", "97"), ("2026-09-17", "96.9999"),
                 ):

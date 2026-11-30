@@ -66,7 +66,7 @@ class SupplementalSourceTests(unittest.TestCase):
                 ("2026-06-30T23:59:59+00:00",),
             ).fetchone()[0], 0)
             payloads = [item[0] for item in connection.execute(
-                "SELECT payload_json FROM raw_payloads"
+                "SELECT payload_json FROM raw_payload_contents"
             )]
         self.assertTrue(all("secret" not in raw for raw in payloads))
         payload["data"][0]["value"] = 101

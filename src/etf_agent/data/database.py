@@ -67,6 +67,24 @@ FETCHED_AT_FUTURE_TOLERANCE = timedelta(minutes=5)
 
 DAILY_PRICE_VERSIONS_SCHEMA_VERSION = 10
 
+# 原始回應拆成兩張表：raw_payloads 每次抓取一列（id、run_id、endpoint、fetched_at、來源口徑的
+# sha256 全部保留，下游 raw_payload_id 不變），內文只在 raw_payload_contents 依內容雜湊存一份。
+# 同內容重抓仍新增一列抓取紀錄，所以「每次實際抓取的時間」不受去重影響。
+RAW_PAYLOAD_CONTENTS_COLUMNS_SQL = """
+    content_sha256 TEXT PRIMARY KEY,
+    payload_json TEXT NOT NULL
+"""
+
+RAW_PAYLOADS_COLUMNS_SQL = """
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL REFERENCES collection_runs(run_id),
+    source TEXT NOT NULL,
+    endpoint TEXT NOT NULL,
+    fetched_at TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    content_sha256 TEXT NOT NULL REFERENCES raw_payload_contents(content_sha256)
+"""
+
 
 def _same_value(stored: object, incoming: object) -> bool:
     if stored is None or incoming is None:
@@ -92,15 +110,9 @@ CREATE TABLE IF NOT EXISTS collection_runs (
     error_message TEXT
 );
 
-CREATE TABLE IF NOT EXISTS raw_payloads (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    run_id TEXT NOT NULL REFERENCES collection_runs(run_id),
-    source TEXT NOT NULL,
-    endpoint TEXT NOT NULL,
-    fetched_at TEXT NOT NULL,
-    sha256 TEXT NOT NULL,
-    payload_json TEXT NOT NULL
-);
+CREATE TABLE IF NOT EXISTS raw_payload_contents (%s);
+
+CREATE TABLE IF NOT EXISTS raw_payloads (%s);
 
 CREATE TABLE IF NOT EXISTS instruments (
     symbol TEXT PRIMARY KEY,
@@ -115,7 +127,41 @@ CREATE TABLE IF NOT EXISTS instruments (
 CREATE TABLE IF NOT EXISTS daily_prices (%s);
 %s
 INSERT OR IGNORE INTO schema_versions(version) VALUES (1);
-""" % (DAILY_PRICES_COLUMNS_SQL, DAILY_PRICES_INDEXES_SQL)
+""" % (
+    RAW_PAYLOAD_CONTENTS_COLUMNS_SQL,
+    RAW_PAYLOADS_COLUMNS_SQL,
+    DAILY_PRICES_COLUMNS_SQL,
+    DAILY_PRICES_INDEXES_SQL,
+)
+
+# 外鍵子欄位的索引：反查「某次抓取／某份原始資料被誰引用」時不必整表掃描。
+# 只建在 database.py 自己定義的表；其他模組的表在各自的 schema 字串補。
+FOREIGN_KEY_INDEXES_SQL = """
+CREATE INDEX IF NOT EXISTS idx_raw_payloads_run ON raw_payloads(run_id);
+CREATE INDEX IF NOT EXISTS idx_raw_payloads_content ON raw_payloads(content_sha256);
+CREATE INDEX IF NOT EXISTS idx_daily_prices_raw_payload ON daily_prices(raw_payload_id);
+CREATE INDEX IF NOT EXISTS idx_daily_prices_run ON daily_prices(run_id);
+CREATE INDEX IF NOT EXISTS idx_document_instruments_symbol ON document_instruments(symbol);
+CREATE INDEX IF NOT EXISTS idx_quality_issues_run ON quality_issues(run_id);
+CREATE INDEX IF NOT EXISTS idx_snapshot_documents_document ON snapshot_documents(document_id);
+CREATE INDEX IF NOT EXISTS idx_snapshot_prices_raw_payload ON snapshot_prices(raw_payload_id);
+CREATE INDEX IF NOT EXISTS idx_snapshot_prices_symbol ON snapshot_prices(symbol);
+CREATE INDEX IF NOT EXISTS idx_source_documents_supersedes ON source_documents(supersedes_document_id);
+CREATE INDEX IF NOT EXISTS idx_source_documents_raw_payload ON source_documents(raw_payload_id);
+CREATE INDEX IF NOT EXISTS idx_universe_validation_source_report ON universe_validation_runs(source_report_id);
+"""
+
+RAW_PAYLOAD_CONTENTS_SCHEMA_VERSION = 11
+FOREIGN_KEY_INDEXES_SCHEMA_VERSION = 12
+
+
+class RawPayloadIntegrityError(ValueError):
+    """原始資料內容遺失或雜湊不符；讀取端一律失敗，不回傳空值。"""
+
+
+def payload_content_sha256(payload: str) -> str:
+    """raw_payload_contents 的鍵：實際保存文字的 SHA-256（與 raw_payloads.sha256 的來源口徑無關）。"""
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 ANALYSIS_VIEW = """
 DROP VIEW IF EXISTS analysis_daily_prices;
@@ -416,6 +462,15 @@ class MarketDataDatabase:
             connection.execute(
                 "INSERT OR IGNORE INTO schema_versions(version) VALUES (7)"
             )
+            connection.commit()
+            if self.raw_payloads_has_inline_payload(connection):
+                self.backup_once(connection, ".pre-raw-payload-contents-migration.bak", "raw_payloads")
+            self.migrate_raw_payload_contents(connection)
+            connection.executescript(FOREIGN_KEY_INDEXES_SQL)
+            connection.execute(
+                "INSERT OR IGNORE INTO schema_versions(version) VALUES (?)",
+                (FOREIGN_KEY_INDEXES_SCHEMA_VERSION,),
+            )
             connection.executescript(ANALYSIS_VIEW)
 
     def backup_before_source_document_migration(self, connection: sqlite3.Connection) -> None:
@@ -425,7 +480,11 @@ class MarketDataDatabase:
         ).fetchone()
         if not exists or not self.source_documents_has_content_unique(connection):
             return
-        backup_path = self.path.with_name(self.path.name + ".pre-source-documents-migration.bak")
+        self.backup_once(connection, ".pre-source-documents-migration.bak", "source_documents")
+
+    def backup_once(self, connection: sqlite3.Connection, suffix: str, label: str) -> None:
+        """在資料庫同目錄留一份一致的遷移前備份（只做一次，已存在不覆蓋）。"""
+        backup_path = self.path.with_name(self.path.name + suffix)
         if backup_path.exists():
             return
         # 先寫暫存檔、完整性檢查通過才改名：中斷時不會留下看似有效的殘缺備份擋住下次重做。
@@ -435,7 +494,7 @@ class MarketDataDatabase:
         try:
             connection.backup(target)
             if target.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
-                raise sqlite3.DatabaseError("source_documents 遷移前備份完整性檢查失敗")
+                raise sqlite3.DatabaseError("%s 遷移前備份完整性檢查失敗" % label)
         except BaseException:
             target.close()
             partial.unlink(missing_ok=True)
@@ -503,6 +562,124 @@ class MarketDataDatabase:
         finally:
             connection.execute("PRAGMA foreign_keys = ON")
         return after
+
+    @staticmethod
+    def raw_payloads_has_inline_payload(connection: sqlite3.Connection) -> bool:
+        """raw_payloads 是否仍是舊結構（每列自帶 payload_json 內文）。"""
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(raw_payloads)").fetchall()}
+        return "payload_json" in columns
+
+    @classmethod
+    def migrate_raw_payload_contents(cls, connection: sqlite3.Connection) -> int:
+        """把舊 raw_payloads 的內文搬進 raw_payload_contents（同內容只存一份）；回傳搬移列數。
+
+        每一列抓取紀錄原樣保留（id、run_id、source、endpoint、fetched_at、sha256 都不變），
+        只把 payload_json 換成 content_sha256。依 SQLite 12 步重建：關閉外鍵、同一交易內建新表、
+        逐列核對「新表讀回的內文 == 舊內文」與列數、外鍵檢查通過才換名。已遷移時只補記版本號。
+        """
+        if not cls.raw_payloads_has_inline_payload(connection):
+            connection.execute(
+                "INSERT OR IGNORE INTO schema_versions(version) VALUES (?)",
+                (RAW_PAYLOAD_CONTENTS_SCHEMA_VERSION,),
+            )
+            return 0
+        if connection.in_transaction:
+            connection.commit()
+        connection.create_function("etf_payload_sha256", 1, payload_content_sha256, deterministic=True)
+        connection.execute("PRAGMA foreign_keys = OFF")
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                connection.execute("DROP TABLE IF EXISTS raw_payloads_rebuilt")
+                connection.execute(
+                    "CREATE TABLE IF NOT EXISTS raw_payload_contents (%s)" % RAW_PAYLOAD_CONTENTS_COLUMNS_SQL
+                )
+                connection.execute("CREATE TABLE raw_payloads_rebuilt (%s)" % RAW_PAYLOADS_COLUMNS_SQL)
+                before = int(connection.execute("SELECT COUNT(*) FROM raw_payloads").fetchone()[0])
+                connection.execute(
+                    """
+                    INSERT INTO raw_payloads_rebuilt(id, run_id, source, endpoint, fetched_at, sha256, content_sha256)
+                    SELECT id, run_id, source, endpoint, fetched_at, sha256, etf_payload_sha256(payload_json)
+                    FROM raw_payloads ORDER BY id
+                    """
+                )
+                connection.execute(
+                    """
+                    INSERT OR IGNORE INTO raw_payload_contents(content_sha256, payload_json)
+                    SELECT rebuilt.content_sha256, legacy.payload_json
+                    FROM raw_payloads_rebuilt AS rebuilt JOIN raw_payloads AS legacy USING(id)
+                    ORDER BY rebuilt.id
+                    """
+                )
+                # 逐列核對：每個 id 讀回的內文與抓取欄位都必須與舊表完全相同。
+                matched = int(
+                    connection.execute(
+                        """
+                        SELECT COUNT(*)
+                        FROM raw_payloads AS legacy
+                        JOIN raw_payloads_rebuilt AS rebuilt USING(id)
+                        JOIN raw_payload_contents AS content
+                          ON content.content_sha256 = rebuilt.content_sha256
+                        WHERE content.payload_json = legacy.payload_json
+                          AND rebuilt.run_id = legacy.run_id
+                          AND rebuilt.source = legacy.source
+                          AND rebuilt.endpoint = legacy.endpoint
+                          AND rebuilt.fetched_at = legacy.fetched_at
+                          AND rebuilt.sha256 = legacy.sha256
+                        """
+                    ).fetchone()[0]
+                )
+                if matched != before:
+                    raise RawPayloadIntegrityError(
+                        "raw_payloads 遷移核對不符：%d 列中只有 %d 列內容一致" % (before, matched)
+                    )
+                next_id = connection.execute(
+                    "SELECT seq FROM sqlite_sequence WHERE name = 'raw_payloads'"
+                ).fetchone()
+                connection.execute("DROP TABLE raw_payloads")
+                connection.execute("ALTER TABLE raw_payloads_rebuilt RENAME TO raw_payloads")
+                if next_id is not None:
+                    # 保留 AUTOINCREMENT 計數，已刪除過的 id 不會被重新發出。
+                    connection.execute("DELETE FROM sqlite_sequence WHERE name = 'raw_payloads'")
+                    connection.execute(
+                        "INSERT INTO sqlite_sequence(name, seq) VALUES ('raw_payloads', ?)", (next_id[0],)
+                    )
+                violations = connection.execute("PRAGMA foreign_key_check").fetchall()
+                if violations:
+                    raise RawPayloadIntegrityError("raw_payloads 遷移後外鍵檢查失敗：%d 筆" % len(violations))
+                connection.execute(
+                    "INSERT OR IGNORE INTO schema_versions(version) VALUES (?)",
+                    (RAW_PAYLOAD_CONTENTS_SCHEMA_VERSION,),
+                )
+                connection.execute("COMMIT")
+            except BaseException:
+                connection.execute("ROLLBACK")
+                raise
+        finally:
+            connection.execute("PRAGMA foreign_keys = ON")
+        return before
+
+    @staticmethod
+    def read_raw_payload(connection: sqlite3.Connection, raw_payload_id: int) -> str:
+        """依 raw_payload_id 讀回原始內文；內容遺失或雜湊不符一律拋錯，不回傳空值。"""
+        row = connection.execute(
+            """
+            SELECT raw_payloads.content_sha256 AS content_sha256, raw_payload_contents.payload_json AS payload_json
+            FROM raw_payloads
+            LEFT JOIN raw_payload_contents
+              ON raw_payload_contents.content_sha256 = raw_payloads.content_sha256
+            WHERE raw_payloads.id = ?
+            """,
+            (raw_payload_id,),
+        ).fetchone()
+        if row is None:
+            raise RawPayloadIntegrityError("找不到 raw_payload_id=%s" % raw_payload_id)
+        payload = row[1]
+        if payload is None:
+            raise RawPayloadIntegrityError("raw_payload_id=%s 的原始內文遺失" % raw_payload_id)
+        if payload_content_sha256(payload) != row[0]:
+            raise RawPayloadIntegrityError("raw_payload_id=%s 的原始內文雜湊不符" % raw_payload_id)
+        return payload
 
     @staticmethod
     def daily_prices_versioned(connection: sqlite3.Connection) -> bool:
@@ -650,11 +827,28 @@ class MarketDataDatabase:
         endpoint: str,
         fetched_at: str,
         payload: str,
+        sha256: Optional[str] = None,
     ) -> int:
+        """每次抓取新增一列紀錄；內文依內容雜湊只存一份。
+
+        ``sha256`` 是來源口徑的雜湊（預設為內文本身的 SHA-256）；補充來源保存包裝後的內文、
+        雜湊卻算原始回應，所以可另行傳入。內容表已有同雜湊但文字不同時拋錯，不覆蓋。
+        """
+        content_sha256 = payload_content_sha256(payload)
+        connection.execute(
+            "INSERT OR IGNORE INTO raw_payload_contents(content_sha256, payload_json) VALUES (?, ?)",
+            (content_sha256, payload),
+        )
+        stored = connection.execute(
+            "SELECT payload_json FROM raw_payload_contents WHERE content_sha256 = ?",
+            (content_sha256,),
+        ).fetchone()
+        if stored is None or stored[0] != payload:
+            raise RawPayloadIntegrityError("raw_payload_contents 內容與雜湊不一致：%s" % content_sha256)
         cursor = connection.execute(
             """
             INSERT INTO raw_payloads(
-                run_id, source, endpoint, fetched_at, sha256, payload_json
+                run_id, source, endpoint, fetched_at, sha256, content_sha256
             ) VALUES (?, ?, ?, ?, ?, ?)
             """,
             (
@@ -662,8 +856,8 @@ class MarketDataDatabase:
                 source,
                 endpoint,
                 fetched_at,
-                hashlib.sha256(payload.encode("utf-8")).hexdigest(),
-                payload,
+                sha256 if sha256 is not None else content_sha256,
+                content_sha256,
             ),
         )
         return int(cursor.lastrowid)
