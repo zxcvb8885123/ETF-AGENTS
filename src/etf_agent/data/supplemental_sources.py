@@ -86,6 +86,9 @@ CREATE TABLE IF NOT EXISTS finmind_news_candidates (
 );
 CREATE INDEX IF NOT EXISTS idx_finmind_news_candidates_cutoff
 ON finmind_news_candidates(stock_id, available_at, canonical_content_id);
+CREATE INDEX IF NOT EXISTS idx_supplemental_facts_raw_payload ON supplemental_facts(raw_payload_id);
+CREATE INDEX IF NOT EXISTS idx_news_candidates_raw_payload ON news_candidates(raw_payload_id);
+CREATE INDEX IF NOT EXISTS idx_finmind_news_candidates_raw_payload ON finmind_news_candidates(raw_payload_id);
 INSERT OR IGNORE INTO schema_versions(version) VALUES (9);
 """
 
@@ -118,13 +121,10 @@ class SupplementalRepository:
                 "VALUES (?, ?, ?, ?, 'success', ?)",
                 (run_id, source, fetched_at, fetched_at, len(rows)),
             )
-            cursor = connection.execute(
-                "INSERT INTO raw_payloads(run_id, source, endpoint, fetched_at, sha256, payload_json) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (run_id, source, endpoint, fetched_at, canonical_sha256(raw),
-                 canonical_json({"raw": raw})),
+            raw_id = MarketDataDatabase.insert_raw_payload(
+                connection, run_id, source, endpoint, fetched_at,
+                canonical_json({"raw": raw}), sha256=canonical_sha256(raw),
             )
-            raw_id = cursor.lastrowid
             stored = 0
             for row in rows:
                 fields = {**row, "raw_payload_id": raw_id}

@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from etf_agent.automation.daily_pipeline import DailyDecisionPipeline
 from etf_agent.data.corporate import CorporateRecord, SourceDocument
+from etf_agent.data.database import payload_content_sha256
 from etf_agent.data.universe import Instrument
 from etf_agent.evaluation.answers import answer_key, pool_scores, score_day
 from etf_agent.evaluation import (
@@ -199,7 +200,8 @@ class DataCoverageTests(unittest.TestCase):
         self.connection = sqlite3.connect(":memory:")
         self.connection.row_factory = sqlite3.Row
         self.connection.executescript("""
-            CREATE TABLE raw_payloads(id INTEGER, source TEXT, fetched_at TEXT, payload_json TEXT);
+            CREATE TABLE raw_payload_contents(content_sha256 TEXT PRIMARY KEY, payload_json TEXT NOT NULL);
+            CREATE TABLE raw_payloads(id INTEGER, source TEXT, fetched_at TEXT, content_sha256 TEXT);
             CREATE TABLE source_documents(source TEXT, external_id TEXT, version INTEGER, body TEXT);
             CREATE TABLE daily_prices(source TEXT, symbol TEXT, trade_date TEXT);
         """)
@@ -207,7 +209,10 @@ class DataCoverageTests(unittest.TestCase):
                          Instrument("8069.TWO", "8069", "元太", "TPEX", "2026-09-01")]
 
     def test_missing_and_stale_documents_are_counted(self):
-        self.connection.execute("INSERT INTO raw_payloads VALUES(1,'TWSE_TEST','2026-10-23T00:00:00+00:00','[]')")
+        content_sha256 = payload_content_sha256("[]")
+        self.connection.execute("INSERT INTO raw_payload_contents VALUES(?, '[]')", (content_sha256,))
+        self.connection.execute("INSERT INTO raw_payloads VALUES(1,'TWSE_TEST','2026-10-23T00:00:00+00:00',?)",
+                                (content_sha256,))
         self.connection.execute("INSERT INTO source_documents VALUES('TWSE_TEST','a',1,'old')")
 
         class Provider:

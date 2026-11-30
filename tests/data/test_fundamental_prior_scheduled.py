@@ -187,7 +187,7 @@ class ScheduledPriorRepairTests(unittest.TestCase):
         self.assertEqual(redact_secret("abc", "abc"), "abc")
         self.run_repair([make_anchor("1101.TW")], FakeFinMind(), secret=TOKEN)
         with sqlite3.connect(self.path) as connection:
-            dump = "\n".join(row[0] for row in connection.execute("SELECT payload_json FROM raw_payloads"))
+            dump = "\n".join(row[0] for row in connection.execute("SELECT payload_json FROM raw_payload_contents"))
         self.assertNotIn(TOKEN, dump)
 
     def test_scheduled_does_not_create_output_directory(self):

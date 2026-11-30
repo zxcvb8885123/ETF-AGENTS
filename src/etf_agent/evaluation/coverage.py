@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Dict, List, Mapping, Sequence
 
 from etf_agent.data.corporate_provider import OfficialCorporateProviderFactory
+from etf_agent.data.database import MarketDataDatabase
 from etf_agent.data.universe import Instrument
 
 from .contracts import COVERAGE_SCHEMA_VERSION, EvaluationError
@@ -40,7 +41,7 @@ def document_recall(connection: sqlite3.Connection, sources_config: Mapping[str,
     results = []
     for provider in OfficialCorporateProviderFactory().create(sources_config):
         raw = connection.execute(
-            "SELECT id, fetched_at, payload_json FROM raw_payloads WHERE source = ? ORDER BY fetched_at DESC, id DESC LIMIT 1",
+            "SELECT id, fetched_at FROM raw_payloads WHERE source = ? ORDER BY fetched_at DESC, id DESC LIMIT 1",
             (provider.source,),
         ).fetchone()
         row: Dict[str, object] = {"source": provider.source, "document_type": provider.document_type}
@@ -48,7 +49,7 @@ def document_recall(connection: sqlite3.Connection, sources_config: Mapping[str,
             results.append({**row, "status": "no_payload", "expected": 0, "found": 0, "current": 0, "recall": None})
             continue
         try:
-            records, _, _ = provider.parse(raw["payload_json"], raw["fetched_at"])
+            records, _, _ = provider.parse(MarketDataDatabase.read_raw_payload(connection, raw["id"]), raw["fetched_at"])
         except Exception as error:  # noqa: BLE001 — 解析失敗本身就是要回報的抓取問題
             results.append({**row, "status": "parse_failed", "error": str(error)[:200], "fetched_at": raw["fetched_at"],
                             "expected": 0, "found": 0, "current": 0, "recall": None})

@@ -45,7 +45,7 @@ class TpexHistoryTests(unittest.TestCase):
             result = collect_quotes(path, date(2026, 9, 30), {"3105.TWO"}, opener=lambda *_args, **_kwargs: Response(payload()))
             self.assertEqual(result["stored_rows"], 1)
             with store.connect() as connection:
-                row = connection.execute("SELECT d.source, d.trade_value, r.payload_json, r.sha256 FROM daily_prices d JOIN raw_payloads r ON d.raw_payload_id = r.id").fetchone()
+                row = connection.execute("SELECT d.source, d.trade_value, c.payload_json, r.sha256 FROM daily_prices d JOIN raw_payloads r ON d.raw_payload_id = r.id JOIN raw_payload_contents c ON c.content_sha256 = r.content_sha256").fetchone()
                 self.assertEqual(row["source"], SOURCE)
                 self.assertEqual(row["trade_value"], 15230123)
                 self.assertEqual(row["payload_json"], payload())

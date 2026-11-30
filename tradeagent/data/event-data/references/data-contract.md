@@ -2,7 +2,7 @@
 
 ## 來源優先順序
 
-月營收、重大訊息與財報彙總資料使用設定好的 TWSE／TPEx OpenAPI 端點。必須先把完整回應保存至 `raw_payloads`，才能使用解析後的紀錄。新聞可以指出待調查的線索，但不得取代官方數值。
+月營收、重大訊息與財報彙總資料使用設定好的 TWSE／TPEx OpenAPI 端點。必須先把完整回應保存至 `raw_payloads`，才能使用解析後的紀錄。`raw_payloads` 每次抓取一列（`id`、`run_id`、`endpoint`、`fetched_at`、來源口徑的 `sha256` 不變），內文依內容雜湊只在 `raw_payload_contents` 存一份；一律以 `MarketDataDatabase.insert_raw_payload` 寫入、`read_raw_payload` 讀回，內容遺失或雜湊不符即失敗。新聞可以指出待調查的線索，但不得取代官方數值。
 
 M0 來源健康檢查只能使用 `config/data_sources.json` 中的 `source_probes`。探測結果要記錄端點、HTTP 狀態、schema 欄位、資料日期、筆數、內容雜湊、延遲、交易池涵蓋率、缺漏代號與結構化錯誤。單次請求成功只能證明目前可以連線，不能證明長期穩定或具備歷史資料。
 

@@ -80,13 +80,9 @@ def seed_history(database, rows):
                 "INSERT INTO collection_runs(run_id, source, started_at, status) VALUES (?, ?, ?, 'success')",
                 (run_id, row["source"], row["fetched_at"]),
             )
-            payload_id = connection.execute(
-                """
-                INSERT INTO raw_payloads(run_id, source, endpoint, fetched_at, sha256, payload_json)
-                VALUES (?, ?, 'fixture://history', ?, 'sha', '{}')
-                """,
-                (run_id, row["source"], row["fetched_at"]),
-            ).lastrowid
+            payload_id = MarketDataDatabase.insert_raw_payload(
+                connection, run_id, row["source"], "fixture://history", row["fetched_at"], "{}", sha256="sha",
+            )
             connection.execute(
                 """
                 INSERT INTO daily_prices(

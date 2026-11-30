@@ -70,6 +70,7 @@ CREATE TABLE IF NOT EXISTS industry_peer_stats (
 );
 CREATE INDEX IF NOT EXISTS idx_industry_peer_stats_company
 ON industry_peer_stats(source, company_code, fiscal_year, fiscal_quarter);
+CREATE INDEX IF NOT EXISTS idx_industry_peer_stats_raw_payload ON industry_peer_stats(raw_payload_id);
 """
 MAPPING_VERSION = "twse-tpex-t187ap14-2026-11-v1"
 

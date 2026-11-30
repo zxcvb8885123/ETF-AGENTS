@@ -478,13 +478,10 @@ class HistoricalPriceFeatureTests(unittest.TestCase):
                     VALUES ('run-1', 'YAHOO_FINANCE', '2026-09-19T10:00:00+00:00', '2026-09-19T10:01:00+00:00', 'success')
                     """
                 )
-                connection.execute(
-                    """
-                    INSERT INTO raw_payloads(run_id, source, endpoint, fetched_at, sha256, payload_json)
-                    VALUES ('run-1', 'YAHOO_FINANCE', 'fixture://prices', '2026-09-19T10:00:00+00:00', 'abc', '{}')
-                    """
+                payload_id = MarketDataDatabase.insert_raw_payload(
+                    connection, "run-1", "YAHOO_FINANCE", "fixture://prices",
+                    "2026-09-19T10:00:00+00:00", "{}", sha256="abc",
                 )
-                payload_id = connection.execute("SELECT id FROM raw_payloads").fetchone()[0]
                 start = date(2026, 8, 29)
                 for index in range(22):
                     trade_date = (start + timedelta(days=index)).isoformat()
